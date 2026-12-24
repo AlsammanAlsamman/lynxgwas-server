@@ -83,3 +83,6 @@ dist/
 
 # Live settings of an installation: made from config/global.default.json on first use
 config/global.json
+
+# Example-data install state (written at runtime)
+example-data/

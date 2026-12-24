@@ -148,6 +148,9 @@ public class ServerApi {
             if (action.equals("pack-import-progress")) { packs.importProgress(ex); return; }
             if (action.equals("pack-download")) { packs.download(ex); return; }
         }
+        if (action.equals("meta-progress") && ex.getRequestMethod().equalsIgnoreCase("GET")) { metaProgress(ex, userId); return; }
+        if (action.equals("overlap-progress") && ex.getRequestMethod().equalsIgnoreCase("GET")) { overlapProgress(ex, userId); return; }
+        if (action.equals("sample-overlap") && ex.getRequestMethod().equalsIgnoreCase("GET")) { overlapList(ex, userId); return; }
         if (action.equals("usage") && ex.getRequestMethod().equalsIgnoreCase("GET")) {
             json(ex, 200, "{\"projects\":" + ctx.registry.ownedBy(userId).size()
                 + ",\"max_projects\":" + ctx.cfg.maxProjectsPerUser
@@ -160,6 +163,8 @@ public class ServerApi {
         if (b == null) { SecurityGate.deny(ex, 400, "Invalid request"); return; }
 
         if (action.equals("pack-export")) { packs.startExport(ex, b); return; }
+        if (action.equals("meta-analysis")) { metaStart(ex, userId, b); return; }
+        if (action.equals("sample-overlap")) { overlapStart(ex, userId, b); return; }
         if (action.equals("projects")) {
             String name = str(b, "name").trim(), desc = str(b, "description").trim();
             if (name.isEmpty() || name.length() > 80 || desc.length() > 500 || hasControl(name) || hasControl(desc)) {
@@ -196,6 +201,267 @@ public class ServerApi {
             return;
         }
         SecurityGate.deny(ex, 404, "Not found");
+    }
+
+    // ── /api/my/sample-overlap: null-Z correlation between the owner's datasets ──
+    // Each project keeps its results in sample_overlap.json (other project id -> result), so a deleted project takes
+    // its pairs with it and nobody sees another account's datasets.
+    static final class OverlapJob {
+        volatile String state = "running", error;
+        volatile int done, total;
+        final String owner;
+        final List<String> log = Collections.synchronizedList(new ArrayList<>());
+        OverlapJob(String owner) { this.owner = owner; }
+    }
+    private final Map<String, OverlapJob> overlapJobs = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, String> overlapRunning = new java.util.concurrent.ConcurrentHashMap<>();   // owner -> job
+
+    /** The owner's projects with summary statistics: id -> config, in name order. */
+    private Map<String, Config> overlapDatasets(String userId) {
+        Map<String, Config> out = new LinkedHashMap<>();
+        List<ProjectRegistry.Entry> own = new ArrayList<>(ctx.registry.ownedBy(userId));
+        own.sort(Comparator.comparing(e -> e.name == null ? "" : e.name.toLowerCase(Locale.ROOT)));
+        for (ProjectRegistry.Entry e : own) {
+            File d = new File(ctx.cfg.projectsDir(), e.projectId);
+            if (!new File(d, "input/gwas.tsv").isFile() || !new File(d, "config.properties").isFile()) continue;
+            try { out.put(e.projectId, Config.loadFromProject(d.getAbsolutePath())); } catch (Exception ignored) {}
+        }
+        return out;
+    }
+
+    private static String overlapDisease(Config c) {
+        String n = c.diseaseName == null ? "" : c.diseaseName.trim().toLowerCase(Locale.ROOT);
+        return n.isEmpty() ? "disease not set" : n;
+    }
+
+    private Map<String, Object> overlapRead(String projectId) {
+        File f = new File(new File(ctx.cfg.projectsDir(), projectId), "sample_overlap.json");
+        if (!f.isFile()) return new LinkedHashMap<>();
+        try { return MiniJson.asObject(MiniJson.parse(new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8))); }
+        catch (Exception e) { return new LinkedHashMap<>(); }
+    }
+
+    private synchronized void overlapWrite(String projectId, String other, Map<String, Object> row) throws IOException {
+        File dir = new File(ctx.cfg.projectsDir(), projectId);
+        if (!dir.isDirectory()) return;   // deleted meanwhile
+        Map<String, Object> m = overlapRead(projectId);
+        m.put(other, row);
+        File f = new File(dir, "sample_overlap.json"), tmp = new File(dir, "sample_overlap.json.tmp");
+        Files.write(tmp.toPath(), MiniJson.encode(m).getBytes(StandardCharsets.UTF_8));
+        Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    // GET -> {flag, null_z, datasets:[{id, name, disease}], pairs:[{a, b, r, shared, null_snps, flagged, date, current}], running_job}
+    private void overlapList(HttpExchange ex, String userId) throws IOException {
+        Map<String, Config> ds = overlapDatasets(userId);
+        Map<String, String> stamps = new HashMap<>();
+        List<Object> dl = new ArrayList<>();
+        for (Map.Entry<String, Config> e : ds.entrySet()) {
+            ProjectRegistry.Entry en = ctx.registry.entry(e.getKey());
+            Map<String, Object> d = new LinkedHashMap<>();
+            d.put("id", e.getKey()); d.put("name", en == null ? e.getKey() : en.name); d.put("disease", overlapDisease(e.getValue()));
+            dl.add(d);
+            stamps.put(e.getKey(), Integer.toHexString(SampleOverlap.stamp(e.getValue()).hashCode()));
+        }
+        List<Object> pl = new ArrayList<>();
+        for (String a : ds.keySet())
+            for (Map.Entry<String, Object> e : overlapRead(a).entrySet()) {
+                String b = e.getKey();
+                if (!ds.containsKey(b) || a.compareTo(b) > 0) continue;   // each pair once, from its first project
+                Map<String, Object> r = new LinkedHashMap<>(MiniJson.asObject(e.getValue()));
+                r.put("a", a); r.put("b", b);
+                r.put("current", stamps.get(a).equals(r.get("stamp_a")) && stamps.get(b).equals(r.get("stamp_b")));
+                r.remove("stamp_a"); r.remove("stamp_b");
+                pl.add(r);
+            }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("flag", SampleOverlap.FLAG); m.put("null_z", SampleOverlap.NULL_Z);
+        m.put("datasets", dl); m.put("pairs", pl);
+        String run = overlapRunning.get(userId);
+        if (run != null && overlapJobs.containsKey(run) && "running".equals(overlapJobs.get(run).state)) m.put("running_job", run);
+        json(ex, 200, MiniJson.encode(m));
+    }
+
+    // POST {"ids":[...], "scope":"within"|"all", "focus":"<id>"} -> {job, pairs}
+    private void overlapStart(HttpExchange ex, String userId, Map<String, Object> b) throws IOException {
+        Map<String, Config> ds = overlapDatasets(userId);
+        List<String> ids = new ArrayList<>();
+        for (Object o : MiniJson.asArray(b.get("ids"))) {
+            String id = String.valueOf(o);
+            if (!ds.containsKey(id)) { SecurityGate.deny(ex, 403, "Only your own datasets with summary statistics can be tested."); return; }
+            if (!ids.contains(id)) ids.add(id);
+        }
+        String scope = str(b, "scope"), focus = str(b, "focus");
+        if (!focus.isEmpty()) {
+            if (!ds.containsKey(focus)) { SecurityGate.deny(ex, 403, "Only your own datasets with summary statistics can be tested."); return; }
+            if (!ids.contains(focus)) ids.add(0, focus);
+        }
+        List<String[]> pairs = new ArrayList<>();
+        for (int i = 0; i < ids.size(); i++)
+            for (int j = i + 1; j < ids.size(); j++) {
+                String x = ids.get(i), y = ids.get(j);
+                if (!focus.isEmpty() && !x.equals(focus) && !y.equals(focus)) continue;
+                if (!"all".equals(scope) && !overlapDisease(ds.get(x)).equals(overlapDisease(ds.get(y)))) continue;
+                pairs.add(x.compareTo(y) < 0 ? new String[]{x, y} : new String[]{y, x});
+            }
+        if (pairs.isEmpty()) { SecurityGate.deny(ex, 400, "No pair to test: choose at least two datasets (of the same disease for a within-disease test)."); return; }
+        String jobId = Crypto.randomId(16);
+        OverlapJob job = new OverlapJob(userId);
+        job.total = pairs.size();
+        overlapJobs.put(jobId, job);
+        String why = ctx.jobs.start(userId, "overlap-" + userId, () -> runOverlap(job, pairs, ds));
+        if (why != null) { overlapJobs.remove(jobId); SecurityGate.deny(ex, 429, why); return; }
+        overlapRunning.put(userId, jobId);
+        json(ex, 200, "{\"ok\":true,\"job\":" + q(jobId) + ",\"pairs\":" + pairs.size() + "}");
+    }
+
+    private void runOverlap(OverlapJob job, List<String[]> pairs, Map<String, Config> ds) {
+        Map<String, SampleOverlap.Profile> prof = new HashMap<>();
+        Map<String, Integer> left = new HashMap<>();   // pairs still to do per dataset: a profile is dropped after its last one
+        for (String[] p : pairs) for (String id : p) left.merge(id, 1, Integer::sum);
+        try {
+            for (String[] p : pairs) {
+                for (String id : p)
+                    if (!prof.containsKey(id)) {
+                        ProjectRegistry.Entry en = ctx.registry.entry(id);
+                        String label = en == null ? id : en.name;
+                        prof.put(id, SampleOverlap.profile(new File(ctx.cfg.projectsDir(), id), ds.get(id),
+                            s -> job.log.add(s.replace(id, label))));
+                    }
+                SampleOverlap.Pair r = SampleOverlap.pair(prof.get(p[0]), prof.get(p[1]));
+                Map<String, Object> row = new LinkedHashMap<>();
+                row.put("r", Double.isNaN(r.r) ? null : Math.round(r.r * 10000) / 10000.0);
+                row.put("shared", r.shared); row.put("null_snps", r.nullSnps); row.put("flagged", r.flagged());
+                row.put("date", new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm").format(new Date()));
+                row.put("stamp_a", Integer.toHexString(prof.get(p[0]).stamp.hashCode()));
+                row.put("stamp_b", Integer.toHexString(prof.get(p[1]).stamp.hashCode()));
+                overlapWrite(p[0], p[1], row);
+                for (String id : p) if (left.merge(id, -1, Integer::sum) == 0) prof.remove(id);
+                job.done++;
+            }
+            job.state = "done";
+        } catch (Exception e) {
+            job.error = e.getMessage();
+            job.state = "error";
+        }
+    }
+
+    // GET ?job= -> {state, error, done, total, log}
+    private void overlapProgress(HttpExchange ex, String userId) throws IOException {
+        String q = ex.getRequestURI().getRawQuery();
+        OverlapJob j = overlapJobs.get(q != null && q.startsWith("job=") ? q.substring(4) : "");
+        if (j == null || !userId.equals(j.owner)) { SecurityGate.deny(ex, 404, "No such job"); return; }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("state", j.state); m.put("error", j.error); m.put("done", j.done); m.put("total", j.total);
+        synchronized (j.log) { m.put("log", new ArrayList<Object>(j.log.subList(Math.max(0, j.log.size() - 5), j.log.size()))); }
+        json(ex, 200, MiniJson.encode(m));
+    }
+
+    // ── /api/my/meta-analysis: the owner's datasets combined into a new project of the workspace ──
+    static final class MetaJob {
+        volatile String state = "running", error, projectId;
+        final String owner;
+        final List<String> log = Collections.synchronizedList(new ArrayList<>());
+        volatile Map<String, Object> report;
+        MetaJob(String owner) { this.owner = owner; }
+    }
+    private final Map<String, MetaJob> metaJobs = new java.util.concurrent.ConcurrentHashMap<>();
+
+    // POST {"ids":[...], "method":"ivw|samplesize|mrmega", "gc":false, "name":"...", "allow_overlap":false} -> {job, id}
+    private void metaStart(HttpExchange ex, String userId, Map<String, Object> b) throws IOException {
+        List<MetaAnalysis.Input> inputs = new ArrayList<>();
+        for (Object o : MiniJson.asArray(b.get("ids"))) {
+            String id = String.valueOf(o);
+            ProjectRegistry.Entry e = ctx.registry.entry(id);
+            File d = new File(ctx.cfg.projectsDir(), id);
+            if (e == null || !userId.equals(e.ownerId)) { SecurityGate.deny(ex, 403, "Only your own datasets can be combined."); return; }
+            if (!new File(d, "input/gwas.tsv").isFile()) { SecurityGate.deny(ex, 400, e.name + " has no summary statistics."); return; }
+            inputs.add(new MetaAnalysis.Input(e.name, Config.loadFromProject(d.getAbsolutePath())));
+        }
+        if (inputs.size() < 2) { SecurityGate.deny(ex, 400, "Choose at least two datasets."); return; }
+        MetaAnalysis.Options opt = new MetaAnalysis.Options();
+        opt.method = str(b, "method");
+        if (!Arrays.asList("ivw", "samplesize", "mrmega").contains(opt.method)) opt.method = "ivw";
+        opt.gc = Boolean.TRUE.equals(b.get("gc"));
+        boolean allowOverlap = Boolean.TRUE.equals(b.get("allow_overlap"));
+        String name = str(b, "name").trim();
+        if (name.isEmpty()) name = "Meta-analysis (" + opt.method + ")";
+        if (name.length() > 80 || hasControl(name)) { SecurityGate.deny(ex, 400, "Name the project in up to 80 characters."); return; }
+        String refused = ctx.jobs.refuse(userId);
+        if (refused != null) { SecurityGate.deny(ex, 429, refused); return; }
+        ProjectRegistry.Entry e;
+        synchronized (ctx.registry) {
+            if (ctx.registry.ownedBy(userId).size() >= ctx.cfg.maxProjectsPerUser) {
+                SecurityGate.deny(ex, 403, "You already have " + ctx.cfg.maxProjectsPerUser + " projects. Delete one to create the meta-analysis."); return;
+            }
+            e = ctx.registry.create(userId, name);
+        }
+        File dir = new File(ctx.cfg.projectsDir(), e.projectId);
+        String desc = (opt.method.equals("mrmega") ? "MR-MEGA" : opt.method.equals("samplesize") ? "Sample-size weighted (METAL scheme)"
+            : "Inverse-variance (METAL scheme)") + " meta-analysis of " + inputs.stream().map(i -> i.id).collect(java.util.stream.Collectors.joining(", "));
+        writeMeta(dir, name, desc.length() > 500 ? desc.substring(0, 497) + "..." : desc);
+        String jobId = Crypto.randomId(16);
+        MetaJob job = new MetaJob(userId);
+        job.projectId = e.projectId;
+        metaJobs.put(jobId, job);
+        String why = ctx.jobs.start(userId, "meta-" + e.projectId, () -> runMeta(job, inputs, opt, dir, allowOverlap, userId));
+        if (why != null) { metaJobs.remove(jobId); FileSafety.deleteTree(dir); SecurityGate.deny(ex, 429, why); return; }
+        json(ex, 200, "{\"ok\":true,\"job\":" + q(jobId) + ",\"id\":" + q(e.projectId) + "}");
+    }
+
+    private void runMeta(MetaJob job, List<MetaAnalysis.Input> inputs, MetaAnalysis.Options opt, File dir, boolean allowOverlap, String userId) {
+        try {
+            File inputDir = new File(dir, "input");
+            inputDir.mkdirs();
+            File out = new File(inputDir, "gwas.tsv");
+            MetaAnalysis.Result r = MetaAnalysis.run(inputs, opt, out, new File(dir, "tmp_meta"), job.log::add);
+            Map<String, Object> rep = new LinkedHashMap<>();
+            rep.put("method", r.method); rep.put("datasets", r.ids); rep.put("build", r.build); rep.put("lifted", r.lifted);
+            rep.put("written", r.nWritten); rep.put("overlapping", r.overlapping);
+            job.report = rep;
+            if (!r.ok) throw new IOException(r.error);
+            if (!r.overlapping.isEmpty() && !allowOverlap)
+                throw new IOException("These datasets appear to share samples, which a fixed-effect meta-analysis would count twice: "
+                    + String.join("; ", r.overlapping) + ". Leave one of each pair out, or confirm to run anyway.");
+            if (ctx.registry.storageUsedBy(userId) > (ctx.cfg.maxStoragePerUserMb << 20))
+                throw new IOException("The meta-analysis does not fit in your storage quota. Delete a project first.");
+            Config c = inputs.get(0).cfg;
+            c.gwasFile = out.getAbsolutePath();
+            c.colChr = "chrom"; c.colPos = "pos"; c.colPvalue = "p"; c.colEa = "ea"; c.colNea = "nea"; c.colRsid = "rsid"; c.colVarid = "";
+            c.colBeta = "beta"; c.colSe = "se"; c.colOr = ""; c.colN = "n"; c.colMaf = "eaf"; c.colInfo = "";
+            c.effectType = "beta";
+            c.genomeBuild = r.build;
+            c.gff3File = ctx.cfg.gff3For(c.genomeBuild);
+            c.refPanelPath = ctx.cfg.refPanelFor(c.genomeBuild);
+            c.refPanelPopulation = ctx.cfg.refPanelPopulation;
+            c.ldEnabled = !c.refPanelPath.isEmpty();
+            long n = 0, cases = 0, controls = 0;
+            for (MetaAnalysis.Input in : inputs) { n += in.cfg.sampleN; cases += in.cfg.nCases; controls += in.cfg.nControls; }
+            c.sampleN = (int) Math.min(Integer.MAX_VALUE, n); c.nCases = (int) cases; c.nControls = (int) controls;
+            c.nEffective = 0; c.sampleSizeConfirmed = ""; c.lociFile = "";
+            c.diseaseName = MetaAnalysis.sharedDisease(inputs, false);   // the disease all inputs name: tracks, grouping
+            c.writeProperties(new File(dir, "config.properties").getAbsolutePath());
+            Files.write(new File(dir, "meta_report.json").toPath(), MiniJson.encode(rep).getBytes(StandardCharsets.UTF_8));
+            job.state = "done";
+        } catch (Exception e) {
+            job.error = e.getMessage();
+            job.state = "error";
+            try { ctx.registry.delete(job.projectId); } catch (Exception ignored) {}
+            try { FileSafety.deleteTree(dir); } catch (Exception ignored) {}
+        }
+    }
+
+    // GET ?job= -> {state, log, id, error, report}
+    private void metaProgress(HttpExchange ex, String userId) throws IOException {
+        String q = ex.getRequestURI().getRawQuery();
+        String jobId = q != null && q.startsWith("job=") ? q.substring(4) : "";
+        MetaJob j = metaJobs.get(jobId);
+        if (j == null || !userId.equals(j.owner)) { SecurityGate.deny(ex, 404, "No such job"); return; }
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("state", j.state); m.put("error", j.error); m.put("id", j.projectId);
+        synchronized (j.log) { m.put("log", new ArrayList<Object>(j.log.subList(Math.max(0, j.log.size() - 5), j.log.size()))); }
+        m.put("report", j.report);
+        json(ex, 200, MiniJson.encode(m));
     }
 
     /** project.json with the display name/description, so listings and exports show them. */

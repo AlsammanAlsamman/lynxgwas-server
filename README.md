@@ -18,7 +18,7 @@ scripts/package-server.sh linux-x64 /path/to/linux-jdk-17.0.10   # -> dist/lynxg
 ./run_tests.sh                                                   # includes ServerSecurityTest + ServerHttpTest
 ```
 
-### Running it with Docker, and loading the article's 30 datasets
+### Running it with Docker, and loading the article's 35 datasets and 4 meta-analyses
 
 ```sh
 git clone https://github.com/AlsammanAlsamman/lynxgwas-server.git && cd lynxgwas-server
@@ -29,15 +29,15 @@ docker compose run --rm lynxgwas check                     # lists anything an a
 docker compose up -d --build
 ```
 
-The article's 30 GWAS datasets come as one data pack (`lynxgwas-example-data-v2.zip`, results only, no
+The article's 35 GWAS datasets and its 4 meta-analyses come as one data pack (`lynxgwas-example-data-v5.zip`, results only, no
 summary statistics). Put it in `packs/` next to `docker-compose.yml`, then:
 
 ```sh
-docker compose --profile setup run --rm -v "$PWD/packs:/packs:ro" setup import-pack /packs/lynxgwas-example-data-v2.zip
+docker compose --profile setup run --rm -v "$PWD/packs:/packs:ro" setup import-pack /packs/lynxgwas-example-data-v5.zip
 docker compose restart lynxgwas
 ```
 
-They appear as public, read-only projects with one cross-dataset run over all 30. The import never
+They appear as public, read-only projects with one cross-dataset run over all 35. The import never
 overwrites: projects or runs with the same name are kept, so an older copy must be moved aside first
 (`docs/DEPLOY.md`, section 3). Without Docker: `./lynxgwas-server import-pack <pack.zip>` from the app
 folder, with the server stopped.

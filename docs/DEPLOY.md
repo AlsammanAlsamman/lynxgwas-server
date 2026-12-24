@@ -96,11 +96,11 @@ the GRCh37 datasets are lifted with the UCSC chain (SNPs without a mapping are l
 reference panel must be a GRCh38 one, and the Serpent Plot and Gene Constellation name the lifted
 datasets.
 
-**Public datasets: `import-pack`.** The 30 datasets of the article (results only, no summary statistics)
-are one pack, `lynxgwas-example-data-v2.zip`. Install a pack as public, read-only datasets with
+**Public datasets: `import-pack`.** The 35 datasets and 4 meta-analyses of the article (results only, no summary statistics)
+are one pack, `lynxgwas-example-data-v5.zip`. Install a pack as public, read-only datasets with
 
 ```sh
-./lynxgwas-server import-pack lynxgwas-example-data-v2.zip   # a pack file
+./lynxgwas-server import-pack lynxgwas-example-data-v5.zip   # a pack file
 ./lynxgwas-server import-pack zenodo                          # the published one (config/example_data.json)
 ```
 
@@ -185,7 +185,7 @@ nano docker/server.docker.properties # public.origin, storage limits
 docker compose --profile setup run --rm setup             # once: reference data for GRCh37 (several GB)
 docker compose --profile setup run --rm setup setup --yes --build all   # GRCh37 and GRCh38
 docker compose run --rm lynxgwas check                    # what each analysis still lacks
-docker compose --profile setup run --rm -v "$PWD/packs:/packs:ro" setup import-pack /packs/lynxgwas-example-data-v2.zip  # setup: the reference folder is writable (the pack's Roadmap peaks)
+docker compose --profile setup run --rm -v "$PWD/packs:/packs:ro" setup import-pack /packs/lynxgwas-example-data-v5.zip  # setup: the reference folder is writable (the pack's Roadmap peaks)
 docker compose up -d --build                  # behind your own reverse proxy (127.0.0.1:8765)
 docker compose --profile https up -d --build  # or with the bundled Caddy (HTTPS on 80/443)
 docker compose logs -f lynxgwas

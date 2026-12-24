@@ -29,7 +29,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends unzip build-ess
 ADD --checksum=sha256:0be346f0ffc5d68bc3ae0098ec3f997b470e7d75d9548e0d64a5f40f6bb8caa2 \
     https://s3.amazonaws.com/plink1-assets/plink_linux_x86_64_20250819.zip /tmp/plink.zip
 ADD --checksum=sha256:7a93097ebd6283eea901b6f85a839779fdca5e572d329d430ee6349215c6cab9 \
-    https://vu.data.surfsara.nl/index.php/s/zkKbNeNOZAhFXZB/download /tmp/magma.zip
+    https://raw.githubusercontent.com/cadeleeuw/MAGMA/dbaa4ff9e17853a1a82131666e5a1549b28a9baf/program/magma_v1.10.zip /tmp/magma.zip
 ADD --checksum=sha256:dbb2b5e5d51e278328ff297a403d3dd8ee5f5280f0b6d3d8db74b3e7fead7b49 \
     https://github.com/jianyangqt/gcta/releases/download/v1.94.1/gcta-1.94.1-linux-x86_64-static /opt/bin/gcta64
 ADD --checksum=sha256:f0e1f9d4bb739aa344ee7215c76d79ea22302bc18f7f318598ca95486f89ae8a \
@@ -75,6 +75,7 @@ COPY assets/ assets/
 COPY web/ web/
 COPY tools/ tools/
 COPY regulatory_links/ regulatory_links/
+COPY gene_data/ gene_data/
 COPY docs/images/ docs/images/
 COPY config/global.default.json /app/defaults/global.json
 COPY config/required_data.json /app/defaults/

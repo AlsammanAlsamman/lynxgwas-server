@@ -19,6 +19,8 @@ javac -encoding UTF-8 -d bin -cp "bin$LIBCP" \
   tests/LdCalculatorTest.java \
   tests/GffParserTest.java \
   tests/GwasQcTest.java \
+  tests/MetaAnalysisTest.java \
+  tests/SampleOverlapTest.java \
   tests/GlobalConfigTest.java \
   tests/AnovaUtilTest.java \
   tests/MagmaAdapterTest.java \
@@ -68,6 +70,10 @@ java -cp "bin$LIBCP" GffParserTest || FAILED=1
 echo
 echo "--- GwasQcTest ---"
 java -cp "bin$LIBCP" GwasQcTest || FAILED=1
+echo "--- MetaAnalysisTest ---"
+java -cp "bin$LIBCP" MetaAnalysisTest || FAILED=1
+echo "--- SampleOverlapTest ---"
+java -cp "bin$LIBCP" SampleOverlapTest || FAILED=1
 
 echo
 echo "--- GlobalConfigTest ---"

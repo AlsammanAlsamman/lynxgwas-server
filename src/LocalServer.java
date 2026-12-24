@@ -245,6 +245,8 @@ public class LocalServer {
         route("/api/project/",         this::projectRouter,   PUB,  false);
         route("/api/reference-options", this::referenceOptions, PUB, true);
         route("/api/sce2g/info",       this::sce2gInfoEndpoint, PUB, true);
+        route("/api/gnomad/af",        this::gnomadAfEndpoint, PUB, true);
+        route("/api/gene-constraint",  this::geneConstraintEndpoint, PUB, true);
 
         // rsID recovery, locus identification, export
         route("/api/rsid-recover",      this::rsidRecover,          USER, true);
@@ -506,8 +508,9 @@ public class LocalServer {
     /** Actions that need a project's GWAS summary statistics, which results-only data (a pack without them) lacks. */
     private static final Set<String> RESULTS_ONLY_BLOCKED = new HashSet<>(Arrays.asList(
         "analysis/build-base", "analysis/run", "analysis/run-all", "heritability/run", "sample-size/apply",
-        "update-locus", "create-locus", "split-locus", "delete-locus", "merge-loci", "undo-mutation", "reorder-loci",
-        "qc"));
+        "update-locus", "create-locus", "split-locus", "delete-locus", "merge-loci", "undo-mutation", "reorder-loci"));
+    // "qc" and "gnomad-check" are not blocked here: on a results-only project they show the result saved in the pack
+    // (servedSavedResult) and refuse only a recompute
 
     private static boolean isResultsOnly(String projectId) {
         ProjectMetadata pm = ProjectMetadata.load(new File("projects", projectId).getAbsolutePath());
@@ -582,9 +585,7 @@ public class LocalServer {
     private Map<String, Object> sce2gInfo(String preset) {
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("available", Sce2gLinks.available());
-        m.put("resource", "scE2G");
-        m.put("citation", Sce2gLinks.citation());
-        m.put("threshold", Sce2gLinks.thresholdText());
+        m.putAll(Sce2gLinks.sourceInfo(Sce2gLinks.select(preset)));
         m.put("preset", preset);
         List<Object> presets = new ArrayList<>();
         for (String[] p : Sce2gLinks.presets()) {
@@ -946,6 +947,10 @@ public class LocalServer {
             projectProgressEndpoint(ex, projectId);
         } else if (action.equals("qc")) {
             projectQc(ex, projectId, projectDir);
+        } else if (action.equals("gnomad-check")) {
+            projectGnomadCheck(ex, projectId, projectDir);
+        } else if (action.equals("gnomad-af")) {
+            projectGnomadAf(ex, projectDir);
         } else if (action.equals("evidence")) {
             if ("POST".equalsIgnoreCase(ex.getRequestMethod())) {
                 projectEvidenceUpload(ex, projectId, projectDir);
@@ -1013,6 +1018,101 @@ public class LocalServer {
 
     // GET /api/project/{id}/qc — genomic inflation (lambda_GC), cached by GWAS-file content hash;
     // optionally accepts a POST with a user-supplied LDSC intercept to compute the attenuation ratio.
+    // GET /api/gene-constraint?genes=A,B,... — gnomAD v4.1 pLI, LOEUF and missense Z of the given genes (symbols or Ensembl ids)
+    private void geneConstraintEndpoint(HttpExchange ex) throws IOException {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("available", GeneConstraint.available());
+        out.put("source", GeneConstraint.SOURCE);
+        Map<String, Object> genes = new LinkedHashMap<>();
+        String q = queryParam(ex, "genes");
+        if (q != null) for (String g : q.split(",")) {
+            if (g.trim().isEmpty() || genes.size() >= 2000) continue;
+            double[] v = GeneConstraint.get(g);
+            if (v == null) continue;
+            Map<String, Object> e = new LinkedHashMap<>();
+            e.put("pLI", Double.isNaN(v[0]) ? null : v[0]); e.put("LOEUF", Double.isNaN(v[1]) ? null : v[1]);
+            e.put("mis_z", Double.isNaN(v[2]) ? null : v[2]);
+            genes.put(g.trim(), e);
+        }
+        out.put("genes", genes);
+        respond(ex, 200, "application/json", MiniJson.encode(out).getBytes("UTF-8"));
+    }
+
+    // GET /api/gnomad/af?build=&chr=&pos=&ea=&nea= — gnomAD frequency of one SNP's effect allele, from the offline pack
+    private void gnomadAfEndpoint(HttpExchange ex) throws IOException {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("available", GnomadAf.available());
+        out.put("release", GnomadAf.RELEASE);
+        try {
+            String chr = queryParam(ex, "chr"), pos = queryParam(ex, "pos"), ea = queryParam(ex, "ea"), nea = queryParam(ex, "nea");
+            if (GnomadAf.available() && chr != null && pos != null && ea != null && nea != null) {
+                Map<String, Object> r = GnomadAf.lookup(queryParam(ex, "build"), chr, (long) Double.parseDouble(pos), ea, nea);
+                out.put("found", r != null);
+                if (r != null) out.putAll(r);
+            }
+        } catch (Exception e) {
+            out.put("error", e.getMessage());
+        }
+        respond(ex, 200, "application/json", MiniJson.encode(out).getBytes("UTF-8"));
+    }
+
+    // GET /api/project/{id}/gnomad-af?chr=&pos=&ea=&nea= — one SNP's gnomAD frequency in the project's build, plus
+    // the gnomAD population matching the project's ancestry
+    private void projectGnomadAf(HttpExchange ex, String projectDir) throws IOException {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("available", GnomadAf.available());
+        try {
+            Config cfg = Config.loadFromProject(projectDir);
+            String pop = GnomadAf.popFor(cfg.ancestry);
+            out.put("pop", pop == null ? "nfe" : pop);
+            String chr = queryParam(ex, "chr"), pos = queryParam(ex, "pos"), ea = queryParam(ex, "ea"), nea = queryParam(ex, "nea");
+            if (GnomadAf.available() && chr != null && pos != null && ea != null && nea != null) {
+                Map<String, Object> r = GnomadAf.lookup(cfg.genomeBuild, chr, (long) Double.parseDouble(pos), ea, nea);
+                out.put("found", r != null);
+                if (r != null) out.putAll(r);
+            }
+        } catch (Exception e) {
+            out.put("error", e.getMessage());
+        }
+        respond(ex, 200, "application/json", MiniJson.encode(out).getBytes("UTF-8"));
+    }
+
+    /** A results-only project has no GWAS file, so a check can only show the result saved in the pack: sends it on a GET,
+     *  otherwise the results-only refusal. Returns false for other projects, which compute as usual. */
+    private boolean servedSavedResult(HttpExchange ex, String projectId, File saved) throws IOException {
+        if (!isResultsOnly(projectId)) return false;
+        if (saved.isFile() && "GET".equalsIgnoreCase(ex.getRequestMethod()))
+            respond(ex, 200, "application/json", Files.readAllBytes(saved.toPath()));
+        else resultsOnlyRefusal(ex);
+        return true;
+    }
+
+    // GET /api/project/{id}/gnomad-check?pop= — the dataset's allele frequencies against gnomAD (cached per GWAS file and population)
+    private void projectGnomadCheck(HttpExchange ex, String projectId, String projectDir) throws IOException {
+        Config cfg;
+        try { cfg = Config.loadFromProject(projectDir); }
+        catch (Exception e) { respond(ex, 404, "application/json", ("{\"error\":\"" + escJ(e.getMessage()) + "\"}").getBytes("UTF-8")); return; }
+        String pop = queryParam(ex, "pop");
+        if (pop != null && !Arrays.asList(GnomadAf.POPS).contains(pop)) pop = null;
+        File cacheFile = new File(projectDir, "data/gnomad_check" + (pop == null ? "" : "_" + pop) + ".json");
+        if (servedSavedResult(ex, projectId, cacheFile)) return;
+        String key;
+        try { key = ContentHasher.hashFile(new File(cfg.gwasFile)) + "|" + cfg.colMaf + "|" + cfg.ancestry + "|" + GnomadAf.file().length(); }
+        catch (IOException e) { respond(ex, 400, "application/json", ("{\"error\":\"GWAS file not found\"}").getBytes("UTF-8")); return; }
+        if (cacheFile.isFile()) {
+            String cached = new String(Files.readAllBytes(cacheFile.toPath()), "UTF-8");
+            if (key.equals(extractStr(cached, "cache_key"))) { respond(ex, 200, "application/json", cached.getBytes("UTF-8")); return; }
+        }
+        GnomadAf.Check r = GnomadAf.check(cfg, pop);
+        String json = r.toJson();
+        json = json.substring(0, json.length() - 1) + ",\"cache_key\":\"" + escJ(key) + "\"}";
+        if (r.ok) {
+            new File(projectDir, "data").mkdirs();
+            Files.write(cacheFile.toPath(), json.getBytes("UTF-8"));
+        }
+        respond(ex, r.ok ? 200 : 400, "application/json", json.getBytes("UTF-8"));
+    }
+
     private void projectQc(HttpExchange ex, String projectId, String projectDir) throws IOException {
         Config cfg;
         try {
@@ -1032,6 +1132,7 @@ public class LocalServer {
         }
 
         File cacheFile = new File(projectDir, "data/qc.json");
+        if (servedSavedResult(ex, projectId, cacheFile)) return;
         String gwasHash;
         try { gwasHash = ContentHasher.hashFile(new File(cfg.gwasFile)); }
         catch (IOException e) {
@@ -1046,7 +1147,7 @@ public class LocalServer {
                 // "n_snps_scanned" was added when distance-based pruning was introduced; a cache
                 // written before that fix has the same gwas_hash (the GWAS file didn't change) but
                 // holds an unpruned lambda_GC — without this check it would be served forever.
-                boolean cacheIsCurrentFormat = cached.contains("\"n_snps_scanned\"");
+                boolean cacheIsCurrentFormat = cached.contains("\"n_snps_scanned\"") && cached.contains("\"qq\"");
                 if (cacheIsCurrentFormat && gwasHash.equals(extractStr(cached, "gwas_hash"))) {
                     if (ldscIntercept == null) {
                         respond(ex, 200, "application/json", cached.getBytes("UTF-8"));
@@ -1060,6 +1161,9 @@ public class LocalServer {
                     r.meanChi2 = parseDoubleOr(extractStr(cached, "mean_chi2"), Double.NaN);
                     r.lambdaGC = parseDoubleOr(extractStr(cached, "lambda_gc"), Double.NaN);
                     r.lambdaFlagged = "true".equals(extractStr(cached, "lambda_flagged"));
+                    r.lambdaAll = parseDoubleOr(extractStr(cached, "lambda_all"), Double.NaN);
+                    int q0 = cached.indexOf("\"qq\":{"), q1 = q0 < 0 ? -1 : cached.indexOf('}', q0);
+                    if (q1 > 0) r.qq = cached.substring(q0 + 5, q1 + 1);
                 }
             } catch (Exception ignored) {}
         }
@@ -1142,7 +1246,8 @@ public class LocalServer {
         String locusJson = new String(Files.readAllBytes(locusFile.toPath()), "UTF-8");
         int topSnpIdx = locusJson.indexOf("\"top_snp\":");
         String rsid = topSnpIdx >= 0 ? extractNestedStr(locusJson, topSnpIdx, "id") : null;
-        if (rsid == null || rsid.isEmpty() || !rsid.startsWith("rs")) {
+        boolean fromPack = OpenTargetsL2GClient.packAvailable();
+        if (!fromPack && (rsid == null || rsid.isEmpty() || !rsid.startsWith("rs"))) {
             respond(ex, 200, "application/json",
                 "{\"ok\":false,\"error\":\"Locus has no rsID-form top SNP to look up\"}".getBytes());
             return;
@@ -1151,15 +1256,27 @@ public class LocalServer {
         OpenTargetsL2GClient client = new OpenTargetsL2GClient(projectDir);
         OpenTargetsL2GClient.Result r;
         try {
-            r = client.lookup(rsid);
-        } catch (IOException | InterruptedException e) {
+            if (fromPack) {
+                // the downloaded release, by the top SNP's position (lifted to GRCh38 for GRCh37 projects): no network
+                Map<String, Object> top = MiniJson.asObject(MiniJson.asObject(MiniJson.parse(locusJson)).get("top_snp"));
+                String chr = String.valueOf(top.get("chr"));
+                long pos = ((Number) top.get("pos")).longValue();
+                String build = Config.loadFromProject(projectDir).genomeBuild;
+                long p38 = GenomeLiftover.isGrch38(build) ? pos : GenomeLiftover.position("GRCh37", "GRCh38", chr.replace("chr", ""), pos);
+                r = client.lookupPack(chr, p38, rsid);
+            } else {
+                r = client.lookup(rsid);
+            }
+        } catch (Exception e) {
             respond(ex, 502, "application/json",
                 ("{\"ok\":false,\"error\":\"Open Targets lookup failed: " + escJ(e.getMessage()) + "\"}").getBytes());
             return;
         }
 
         StringBuilder json = new StringBuilder();
-        json.append("{\"ok\":true,\"rsid\":\"").append(escJ(r.rsid)).append('"');
+        json.append("{\"ok\":true,\"rsid\":\"").append(escJ(r.rsid == null ? "" : r.rsid)).append('"');
+        json.append(",\"source\":\"").append(fromPack ? "Open Targets Platform " + OpenTargetsL2GClient.PACK_RELEASE
+            + " (downloaded release)" : "Open Targets Platform (live API)").append('"');
         json.append(",\"variant_id\":").append(r.variantId == null ? "null" : "\"" + escJ(r.variantId) + "\"");
         json.append(",\"credible_set_count\":").append(r.credibleSetCount);
         json.append(",\"genes\":[");
@@ -2359,7 +2476,7 @@ public class LocalServer {
         List<Gene> genes = gff == null ? Collections.emptyList() : gff.overlapping(chr, Math.max(0, locus.start - 1_000_000), locus.end + 1_000_000);
         String eid = eidFor(projectId);
         RegulatoryPeakIndex peaks = RegulatoryPeakIndex.instance(cfg.genomeBuild);
-        File ldDir = RefBuild.ldscDir(cfg.genomeBuild);
+        File ldDir = RefBuild.ldscDir(cfg.genomeBuild, cfg.ancestry);
         File cadd = RefBuild.cadd(cfg.genomeBuild);   // CADD v1.6 prescored SNVs of the project's build (tabix); optional
         long lo = Long.MAX_VALUE, hi = 0;
         for (String[] s : snps) { long p = Long.parseLong(s[1]); lo = Math.min(lo, p); hi = Math.max(hi, p); }
@@ -2620,7 +2737,7 @@ public class LocalServer {
         ldscStatus.put(projectId, "starting");
         String refused = ctx.jobs.start(SecurityGate.userId(ex), "ldsc-" + projectId, () -> {
             try {
-                GenomeHeritability.run(cfg, RefBuild.ldscDir(cfg.genomeBuild), (phase, step) -> ldscStatus.put(projectId, phase));
+                GenomeHeritability.run(cfg, RefBuild.ldscDir(cfg.genomeBuild, cfg.ancestry), (phase, step) -> ldscStatus.put(projectId, phase));
                 ldscStatus.put(projectId, "done");
                 Files.deleteIfExists(ldscErrorFile(cfg).toPath());
             } catch (Exception e) {
@@ -2657,7 +2774,7 @@ public class LocalServer {
             return;
         }
         try {
-            respond(ex, 200, "application/json", SampleSizeCheck.run(cfg, RefBuild.ldscDir(cfg.genomeBuild)).getBytes("UTF-8"));
+            respond(ex, 200, "application/json", SampleSizeCheck.run(cfg, RefBuild.ldscDir(cfg.genomeBuild, cfg.ancestry)).getBytes("UTF-8"));
         } catch (Exception e) {
             respond(ex, 422, "application/json", ("{\"error\":\"" + escJ(String.valueOf(e.getMessage())) + "\"}").getBytes("UTF-8"));
         }
@@ -5104,6 +5221,22 @@ public class LocalServer {
         return out;
     }
 
+    /**
+     * Joint fine-mapping uses one LD panel for every dataset: a dataset whose ancestry differs from the run's panel
+     * population (an East Asian GWAS in a run on the EUR panel) is left out. Unknown ancestry or panel: kept.
+     */
+    private boolean mvsusieAncestryOk(MultiLocusResult result, String pid) {
+        GlobalConfig.RefPanel panel = GlobalConfig.load().findPanel(result.refPanelId);
+        String pop = panel == null ? "" : SerpentPlotBuilder.normalizeAncestry(panel.population);
+        if (pop.isEmpty()) return true;
+        for (MultiLocusResult.DatasetInfo di : result.datasets)
+            if (di.id.equals(pid)) {
+                String a = SerpentPlotBuilder.normalizeAncestry(di.ancestry);
+                return a.isEmpty() || a.equals(pop);
+            }
+        return true;
+    }
+
     /** Datasets genome-wide significant at an aligned locus, by disease group (the Serpent Plot's grouping). */
     private Map<String, List<String>> significantByDisease(MultiLocusResult result, MultiLocusResult.LocusRow row) {
         Map<String, List<String>> out = new TreeMap<>();
@@ -5175,6 +5308,9 @@ public class LocalServer {
                 if (st == null || st.nP5e8 <= 0) continue;
                 String pid = e.getKey();
                 if (!readable.contains(pid)) continue;
+                if (!mvsusieAncestryOk(result, pid)) {
+                    excluded.add(new String[]{pid, "ancestry differs from the reference panel (joint fine-mapping uses one LD panel)"}); continue;
+                }
                 ProjectState ps = ensureProjectState(pid, new File("projects", pid).getAbsolutePath());
                 if (ps == null || ps.loci == null) { excluded.add(new String[]{pid, "project not available"}); continue; }
                 // a dataset on the other build (lifted for this run) is matched in its own coordinates
@@ -5612,6 +5748,8 @@ public class LocalServer {
         for (MultiLocusResult.LocusRow row : result.loci) {
             if (row.mhc) continue; // MHC window: no joint fine-mapping
             Map<String, List<String>> byDis = significantByDisease(result, row);
+            for (List<String> l : byDis.values()) l.removeIf(pid -> !mvsusieAncestryOk(result, pid));
+            byDis.values().removeIf(List::isEmpty);
             if (mode.equals("within")) {
                 for (Map.Entry<String, List<String>> e : byDis.entrySet())
                     if (e.getValue().size() >= 2) units.add(new Object[]{row, e.getKey()});
