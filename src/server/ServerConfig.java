@@ -57,6 +57,8 @@ public class ServerConfig {
     /** Heavy background jobs (processing, analyses) running at once, per user and in total. */
     public int  maxJobsPerUser = 1;
     public int  maxJobsTotal = 4;
+    /** Loci prepared at once (inputs and LD) within one job. */
+    public int  analysisThreads = 2;
     /** Storage for all user projects together (0 = no limit). Uploads are refused when it is used up. */
     public long maxStorageTotalMb = 100_000;
     /** New anonymous workspaces one IP address (IPv6: one /64 network) may create per hour. */
@@ -106,6 +108,7 @@ public class ServerConfig {
         c.maxStoragePerUserMb  = longProp(p, "max.storage.per.user.mb", c.maxStoragePerUserMb);
         c.maxJobsPerUser       = intProp(p, "max.jobs.per.user", c.maxJobsPerUser);
         c.maxJobsTotal         = intProp(p, "max.jobs.total", c.maxJobsTotal);
+        c.analysisThreads      = intProp(p, "analysis.threads", c.analysisThreads);
         c.maxStorageTotalMb    = longProp(p, "max.storage.total.mb", c.maxStorageTotalMb);
         c.maxNewWorkspacesPerIpPerHour = intProp(p, "max.new.workspaces.per.ip.per.hour", c.maxNewWorkspacesPerIpPerHour);
         c.pepperEnv            = p.getProperty("pepper.env", c.pepperEnv).trim();
@@ -120,6 +123,7 @@ public class ServerConfig {
         if (retentionDays < 1) throw new IllegalArgumentException("retention.days must be >= 1");
         if (workspaceIdleDays < retentionDays)
             throw new IllegalArgumentException("workspace.idle.days must be at least retention.days");
+        if (analysisThreads < 1 || analysisThreads > 16) throw new IllegalArgumentException("analysis.threads must be 1 to 16");
         if (maxStorageTotalMb < 0) throw new IllegalArgumentException("max.storage.total.mb must be >= 0");
         if (maxNewWorkspacesPerIpPerHour < 1)
             throw new IllegalArgumentException("max.new.workspaces.per.ip.per.hour must be >= 1");

@@ -1,5 +1,6 @@
 import java.io.*;
 import java.util.*;
+import java.util.concurrent.*;
 
 /**
  * Phase 2: sequentially extract one PLINK bfile subset per locus.
@@ -7,6 +8,8 @@ import java.util.*;
  * can match GWAS SNPs to reference-panel variants without relying on rsid.
  */
 public class PlinkSubsetter {
+
+    private static final int MAX_PARALLEL = 3;
 
     public static class SubsetResult {
         /** "chr:pos" → BIM variant ID (column 2 of .bim). */
@@ -27,11 +30,9 @@ public class PlinkSubsetter {
         Map<Integer, SubsetResult> results = new LinkedHashMap<>();
         new File(config.plinkSubsetsDir()).mkdirs();
 
+        Map<Integer, SubsetResult> extracted = extractAll(loci, plinkBin, config, progress);
         for (Locus locus : loci) {
-            if (progress != null)
-                progress.update("Extracting PLINK subsets", locus.index, loci.size());
-
-            SubsetResult result = subsetLocus(locus, plinkBin, config);
+            SubsetResult result = extracted.get(locus.index);
 
             // Identify top SNP BIM ID
             Snp topSnp = topSnps.get(locus.index);
@@ -77,15 +78,37 @@ public class PlinkSubsetter {
         return results;
     }
 
+    /** Extracts every locus, a few at a time (PlinkRunner keeps their memory within the machine's budget). */
+    private static Map<Integer, SubsetResult> extractAll(List<Locus> loci, String plinkBin, Config config,
+                                                         ProgressTracker progress) throws Exception {
+        ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, Math.min(MAX_PARALLEL, loci.size())));
+        try {
+            Map<Integer, Future<SubsetResult>> running = new LinkedHashMap<>();
+            for (Locus locus : loci) running.put(locus.index, pool.submit(() -> subsetLocus(locus, plinkBin, config)));
+            Map<Integer, SubsetResult> done = new HashMap<>();
+            for (Map.Entry<Integer, Future<SubsetResult>> e : running.entrySet()) {
+                try { done.put(e.getKey(), e.getValue().get()); }
+                catch (ExecutionException x) {
+                    if (x.getCause() instanceof Exception) throw (Exception) x.getCause();
+                    throw x;
+                }
+                if (progress != null) progress.update("Extracting PLINK subsets", done.size(), loci.size());
+            }
+            return done;
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
     private static SubsetResult subsetLocus(Locus locus, String plinkBin, Config config)
-            throws IOException, InterruptedException {
+            throws IOException {
 
         SubsetResult result = new SubsetResult();
         String prefix = config.plinkSubsetsDir() + "/locus_" + locus.index;
 
-        List<String> cmd = Arrays.asList(
-            plinkBin,
-            "--bfile",   config.refPanelPath,
+        String panel = loci.LociIdentifier.panelFor(config.refPanelPath, locus.chr);
+        List<String> args = Arrays.asList(
+            "--bfile",   panel,
             "--chr",     locus.chr,
             "--from-bp", String.valueOf(locus.paddedStart),
             "--to-bp",   String.valueOf(locus.paddedEnd),
@@ -95,11 +118,7 @@ public class PlinkSubsetter {
             "--silent"
         );
 
-        Process proc = new ProcessBuilder(cmd).redirectErrorStream(true).start();
-        try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
-            while (br.readLine() != null) { /* drain */ }
-        }
-        int exit = proc.waitFor();
+        int exit = PlinkRunner.run(plinkBin, args, PlinkRunner.fullPanelMb(panel)).exitCode;
 
         File bimFile = new File(prefix + ".bim");
         if (exit != 0 || !bimFile.exists()) {

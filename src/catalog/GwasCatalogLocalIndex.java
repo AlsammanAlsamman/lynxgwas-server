@@ -388,10 +388,16 @@ public class GwasCatalogLocalIndex {
     }
 
     private static String readUtf8Line(RandomAccessFile raf) throws IOException {
-        ByteArrayOutputStream buf = new ByteArrayOutputStream(256);
-        int b;
-        while ((b = raf.read()) != -1 && b != '\n') buf.write(b);
-        if (b == -1 && buf.size() == 0) return null;
-        return stripTrailingCr(buf.toString(StandardCharsets.UTF_8));
+        // In blocks: RandomAccessFile.read() is one system call per byte, which made a whole-project report take 20-30 s
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(1024);
+        byte[] block = new byte[2048];
+        int n;
+        while ((n = raf.read(block)) != -1) {
+            int end = 0;
+            while (end < n && block[end] != '\n') end++;
+            buf.write(block, 0, end);
+            if (end < n) return stripTrailingCr(buf.toString(StandardCharsets.UTF_8));
+        }
+        return buf.size() == 0 ? null : stripTrailingCr(buf.toString(StandardCharsets.UTF_8));
     }
 }

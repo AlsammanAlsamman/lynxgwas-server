@@ -225,6 +225,18 @@ public class LociIdentifier {
         return allLoci;
     }
 
+    /**
+     * The panel to read for one chromosome: its own copy ({@code <prefix>_chr<N>.bed/.bim/.fam}, made with
+     * {@code plink --bfile <prefix> --chr N --make-bed}) when complete and not older than the whole panel, else the
+     * whole panel. PLINK reads all of a panel's .bim on every call, so the copy is many times faster.
+     */
+    public static String panelFor(String plinkPrefix, String chr) {
+        String own = plinkPrefix + "_chr" + chr;
+        for (String ext : new String[]{".bed", ".bim", ".fam"})
+            if (new File(own + ext).length() == 0) return plinkPrefix;
+        return new File(own + ".bed").lastModified() >= new File(plinkPrefix + ".bed").lastModified() ? own : plinkPrefix;
+    }
+
     // ── Per-chromosome BIM loading (by position, not by ID) ────────────
 
     static Set<Long> loadBimPositions(String plinkPrefix, String chr) {
@@ -317,7 +329,7 @@ public class LociIdentifier {
             Path outPrefix = tmpDir.resolve("clump_chr" + chr);
             List<String> cmd = Arrays.asList(
                 plinkBin,
-                "--bfile", params.refPanelPath,
+                "--bfile", panelFor(params.refPanelPath, chr),
                 "--clump", assocFile.toString(),
                 "--clump-snp-field", "SNP",
                 "--clump-field", "P",

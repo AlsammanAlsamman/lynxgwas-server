@@ -37,6 +37,7 @@ javac -encoding UTF-8 -d bin -cp "bin$LIBCP" \
   tests/GwasFilesTest.java \
   tests/GenomeRsidRecoveryTest.java \
   tests/LociPanelChromosomeTest.java \
+  tests/SpeedPathsTest.java \
   tests/ToolLocatorTest.java \
   tests/PlinkRunnerTest.java \
   tests/LdscRegressionTest.java \
@@ -165,6 +166,8 @@ echo "--- GenomeRsidRecoveryTest ---"
 java -cp "bin$LIBCP" GenomeRsidRecoveryTest || FAILED=1
 echo "--- LociPanelChromosomeTest ---"
 java -cp "bin$LIBCP" LociPanelChromosomeTest || FAILED=1
+echo "--- SpeedPathsTest ---"
+java -cp "bin$LIBCP" SpeedPathsTest || FAILED=1
 
 echo
 echo "--- GlobalSearchIndexTest ---"

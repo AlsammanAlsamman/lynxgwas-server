@@ -39,6 +39,80 @@ public class LocusGwasExtractor {
     }
 
     public static Result run(Config config, Locus locus, File baseDir) throws IOException {
+        return run(config, locus, baseDir, null);
+    }
+
+    /**
+     * One pass over the GWAS that writes each locus's rows, unchanged, to {@code dir/<locus id>.tsv}, so preparing
+     * many loci does not read the whole file once per locus. Loci whose base step is current are left out.
+     */
+    public static Map<String, File> splitByLocus(Config config, List<Locus> loci, File dir) throws IOException {
+        Map<String, List<Locus>> byChr = new HashMap<>();
+        for (Locus l : loci) {
+            StepManifest m = StepManifest.read(new File(BaseStepPipeline.analysisDir(config, l), "base"), "base");
+            if (m == null || !m.isCurrent(computeInputHash(config, l))) byChr.computeIfAbsent(l.chr, k -> new ArrayList<>()).add(l);
+        }
+        Map<String, File> files = new HashMap<>();
+        if (byChr.isEmpty()) return files;
+        dir.mkdirs();
+        Map<String, StringBuilder> pending = new HashMap<>();
+        try (BufferedReader br = gwasio.GwasFiles.open(config.gwasFile)) {
+            String headerLine = br.readLine();
+            if (headerLine == null) return files;
+            String[] header = headerLine.trim().split("\t");
+            int iChr = colIdx(header, config.colChr), iPos = colIdx(header, config.colPos);
+            if (iChr < 0 || iPos < 0) return files;
+            for (List<Locus> ls : byChr.values()) for (Locus l : ls) {
+                files.put(l.id, new File(dir, l.id + ".tsv"));
+                pending.put(l.id, new StringBuilder(headerLine).append('\n'));
+            }
+            String line;
+            long buffered = 0;   // over all loci, so many loci do not add up to much memory
+            while ((line = br.readLine()) != null) {
+                String chr = field(line, iChr), posText = field(line, iPos);
+                if (chr == null || posText == null) continue;
+                List<Locus> here = byChr.get(chr.trim().replaceFirst("^chr", ""));
+                if (here == null) continue;
+                long pos;
+                try { pos = Long.parseLong(posText.trim()); } catch (NumberFormatException e) { continue; }
+                for (Locus l : here) {
+                    if (pos < l.paddedStart || pos > l.paddedEnd) continue;
+                    pending.get(l.id).append(line).append('\n');
+                    buffered += line.length() + 1;
+                }
+                if (buffered > SPLIT_BUFFER_CHARS) {
+                    for (Map.Entry<String, StringBuilder> e : pending.entrySet()) {
+                        flush(files.get(e.getKey()), e.getValue());
+                        e.setValue(new StringBuilder());
+                    }
+                    buffered = 0;
+                }
+            }
+        }
+        for (Map.Entry<String, StringBuilder> e : pending.entrySet()) flush(files.get(e.getKey()), e.getValue());
+        return files;
+    }
+
+    private static final long SPLIT_BUFFER_CHARS = 32L << 20;
+
+    private static void flush(File f, StringBuilder sb) throws IOException {
+        java.nio.file.Files.write(f.toPath(), sb.toString().getBytes("UTF-8"),
+            java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
+    }
+
+    /** The tab-separated field at {@code index}, or null, without splitting the rest of the line. */
+    private static String field(String line, int index) {
+        int start = 0;
+        for (int i = 0; i < index; i++) {
+            start = line.indexOf('\t', start) + 1;
+            if (start == 0) return null;
+        }
+        int end = line.indexOf('\t', start);
+        return end < 0 ? line.substring(start) : line.substring(start, end);
+    }
+
+    /** @param locusRows this locus's rows from {@link #splitByLocus}, or null to read the whole GWAS file */
+    static Result run(Config config, Locus locus, File baseDir, File locusRows) throws IOException {
         Result result = new Result();
         baseDir.mkdirs();
 
@@ -59,7 +133,7 @@ public class LocusGwasExtractor {
 
         // ── Extract GWAS rows ──
         File gwasOut = new File(baseDir, "locus_gwas.tsv");
-        int snpCount = extractGwasRows(config, locus, gwasOut);
+        int snpCount = extractGwasRows(config, locusRows != null ? locusRows.getPath() : config.gwasFile, locus, gwasOut);
         result.gwasSnpCount = snpCount;
         if (snpCount == 0) {
             result.error = "No GWAS SNPs found in locus region";
@@ -108,10 +182,10 @@ public class LocusGwasExtractor {
         return result;
     }
 
-    private static int extractGwasRows(Config config, Locus locus, File outFile)
+    private static int extractGwasRows(Config config, String gwasFile, Locus locus, File outFile)
             throws IOException {
         int count = 0, derivedBetaSe = 0, recomputedPval = 0;
-        try (BufferedReader br = gwasio.GwasFiles.open(config.gwasFile);
+        try (BufferedReader br = gwasio.GwasFiles.open(gwasFile);
              PrintWriter pw = new PrintWriter(new BufferedWriter(new FileWriter(outFile)))) {
 
             String headerLine = br.readLine();
@@ -228,8 +302,9 @@ public class LocusGwasExtractor {
         // A stale subset from an earlier run must not be counted if this run fails
         for (String ext : new String[]{".bed", ".bim", ".fam"}) new File(prefix + ext).delete();
 
+        String panel = loci.LociIdentifier.panelFor(refPanelPath, locus.chr);
         List<String> args = Arrays.asList(
-            "--bfile",   refPanelPath,
+            "--bfile",   panel,
             "--chr",     locus.chr,
             "--from-bp", String.valueOf(locus.paddedStart),
             "--to-bp",   String.valueOf(locus.paddedEnd),
@@ -238,7 +313,7 @@ public class LocusGwasExtractor {
             "--silent"
         );
 
-        PlinkRunner.Result r = PlinkRunner.run(plinkBin, args, PlinkRunner.fullPanelMb(refPanelPath));
+        PlinkRunner.Result r = PlinkRunner.run(plinkBin, args, PlinkRunner.fullPanelMb(panel));
         plinkOut.exitCode = r.exitCode;
         plinkOut.outputTail = r.outputTail;
 

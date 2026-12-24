@@ -18,6 +18,8 @@ public class PlinkRunner {
 
     /** Memory for a PLINK call that reads the whole reference panel .bim (enough for the 46M-variant GRCh37 panel). */
     public static final int FULL_PANEL_MB = 4096;
+    /** A .bim below this size needs less than SUBSET_MB (chr1 of the GRCh38 panel is about 160 MB). */
+    private static final long ONE_CHROMOSOME_BIM_BYTES = 256L << 20;
 
     /**
      * Memory for a PLINK call reading this panel's whole .bim: 3.2 MB per MB of .bim (4 GB held the 1.4 GB .bim of
@@ -25,6 +27,7 @@ public class PlinkRunner {
      */
     public static int fullPanelMb(String bfilePrefix) {
         long bim = new java.io.File(bfilePrefix + ".bim").length();
+        if (bim > 0 && bim < ONE_CHROMOSOME_BIM_BYTES) return SUBSET_MB;   // a one-chromosome copy: several fit at once
         return (int) Math.max(FULL_PANEL_MB, Math.min(Integer.MAX_VALUE, (long) (bim / 1_048_576.0 * 3.2)));
     }
     /** Memory for a PLINK call on a per-locus subset. */

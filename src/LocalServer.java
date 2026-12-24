@@ -1926,7 +1926,7 @@ public class LocalServer {
         String locusId = extractStr(body, "locus_id");
         String ldWindowStr = extractStr(body, "ld_window");
         // The server sets the thread count; a shared machine never takes it from the request
-        final int nThreads = 2;
+        final int nThreads = ctx.cfg.analysisThreads;
         final int ldWindow = (ldWindowStr != null && !ldWindowStr.isEmpty())
             ? Math.max(10, Math.min(Integer.parseInt(ldWindowStr), 5000)) : LdMatrixComputer.DEFAULT_LD_WINDOW;
 
@@ -2742,7 +2742,7 @@ public class LocalServer {
         if (ps != null && ps.loci != null) {
             for (Locus l : ps.loci) {
                 nLoci++;
-                RunSummary rs = latestRuns(ps.config, l).get("heritability_local");
+                RunSummary rs = latestRuns(ps.config, l, "heritability_local").get("heritability_local");
                 if (rs == null || Double.isNaN(rs.localH2)) continue;
                 withH2++;
                 sum += rs.localH2;
@@ -2793,16 +2793,36 @@ public class LocalServer {
     }
 
     /** Newest successful run per tool at this locus (a run counts when provenance.json and result.tsv exist). */
-    static Map<String, RunSummary> latestRuns(Config cfg, Locus locus) {
+    static Map<String, RunSummary> latestRuns(Config cfg, Locus locus) { return latestRuns(cfg, locus, null); }
+
+    /** Summaries of finished runs, by run folder and the size and time of its files, so results are parsed once. */
+    private static final Map<String, RunSummary> RUN_SUMMARIES = Collections.synchronizedMap(
+        new LinkedHashMap<String, RunSummary>(256, 0.75f, true) {
+            @Override protected boolean removeEldestEntry(Map.Entry<String, RunSummary> e) { return size() > 20_000; }
+        });
+
+    private static String fileStamp(File f) { return f.length() + ":" + f.lastModified(); }
+
+    /** @param onlyTool read the results of this tool alone, or null for every tool */
+    static Map<String, RunSummary> latestRuns(Config cfg, Locus locus, String onlyTool) {
         Map<String, RunSummary> latest = new TreeMap<>();
         File[] dirs = new File(BaseStepPipeline.analysisDir(cfg, locus), "runs").listFiles(File::isDirectory);
         if (dirs == null) return latest;
         for (File d : dirs) {
             File prov = new File(d, "provenance.json"), res = new File(d, "result.tsv");
             if (!prov.isFile() || !res.isFile()) continue;
+            String key = d.getAbsolutePath() + "|" + fileStamp(prov) + "|" + fileStamp(res) + "|" + fileStamp(new File(d, "run.log"));
+            RunSummary known = RUN_SUMMARIES.get(key);
+            if (known != null) {
+                RunSummary before = latest.get(known.tool);
+                if ((onlyTool == null || onlyTool.equals(known.tool)) && (before == null || before.timestamp < known.timestamp))
+                    latest.put(known.tool, known);
+                continue;
+            }
             try {
                 Map<String, Object> p = MiniJson.asObject(MiniJson.parse(new String(Files.readAllBytes(prov.toPath()), "UTF-8")));
                 String tool = MiniJson.getStr(p, "tool", "");
+                if (onlyTool != null && !onlyTool.equals(tool)) continue;
                 long ts = p.get("timestamp") instanceof Number ? ((Number) p.get("timestamp")).longValue() : d.lastModified();
                 RunSummary prev = latest.get(tool);
                 if (prev != null && prev.timestamp >= ts) continue;
@@ -2815,7 +2835,7 @@ public class LocalServer {
                     rs.note = "intergenic: no gene within " + (w != null ? w : "10") + " kb, nothing to test"
                         + (ng.isEmpty() ? "" : String.format(Locale.ROOT, "; nearest gene %s (%.1f kb away)", ng, dist / 1000.0));
                 }
-                if (rs != null) latest.put(tool, rs);
+                if (rs != null) { latest.put(tool, rs); RUN_SUMMARIES.put(key, rs); }
             } catch (Exception ignored) {}
         }
         return latest;

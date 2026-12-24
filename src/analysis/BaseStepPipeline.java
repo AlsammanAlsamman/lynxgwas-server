@@ -77,6 +77,10 @@ public class BaseStepPipeline {
      * Run all four base steps for a single locus with configurable LD window.
      */
     public static PipelineResult runAll(Config config, Locus locus, int ldWindow) throws IOException {
+        return runAll(config, locus, ldWindow, null);
+    }
+
+    private static PipelineResult runAll(Config config, Locus locus, int ldWindow, File locusRows) throws IOException {
         PipelineResult pr = new PipelineResult();
         pr.locusId = locus.id;
 
@@ -102,7 +106,7 @@ public class BaseStepPipeline {
 
         // Step 1: Extract
         log.add("[Step 1] GWAS extraction...");
-        LocusGwasExtractor.Result ext = LocusGwasExtractor.run(config, locus, baseDir);
+        LocusGwasExtractor.Result ext = LocusGwasExtractor.run(config, locus, baseDir, locusRows);
         if (!ext.ok) {
             pr.error = "Extract failed: " + ext.error;
             log.add("  FAILED: " + ext.error);
@@ -263,13 +267,30 @@ public class BaseStepPipeline {
     public static List<PipelineResult> runAllLoci(Config config, List<Locus> loci,
                                                    ProgressTracker progress,
                                                    int threads, int ldWindow) throws IOException {
+        if (progress != null) progress.update("Reading the GWAS file", 0, loci.size());
+        File splitDir = new File(config.outputDir, "tmp/gwas_split-" + java.util.UUID.randomUUID());
+        try {
+            Map<String, File> rows = new HashMap<>();
+            try { rows = LocusGwasExtractor.splitByLocus(config, loci, splitDir); }
+            catch (IOException e) {   // not fatal: each locus then reads the whole file itself
+                System.err.printf("[BaseStepPipeline] Could not split the GWAS by locus: %s%n", e.getMessage());
+            }
+            return runAllLoci(config, loci, progress, threads, ldWindow, rows);
+        } finally {
+            deleteRecursive(splitDir);
+            splitDir.getParentFile().delete();   // only when empty
+        }
+    }
+
+    private static List<PipelineResult> runAllLoci(Config config, List<Locus> loci, ProgressTracker progress,
+                                                   int threads, int ldWindow, Map<String, File> rows) {
         if (threads <= 1) {
             List<PipelineResult> results = new ArrayList<>();
             for (int i = 0; i < loci.size(); i++) {
                 Locus locus = loci.get(i);
                 if (progress != null)
                     progress.update("Building base artifacts", i, loci.size());
-                results.add(runOneSafe(config, locus, ldWindow));
+                results.add(runOneSafe(config, locus, ldWindow, rows.get(locus.id)));
                 if (progress != null) progress.completedLoci.add(locus.index);
             }
             if (progress != null) progress.update("Base artifacts complete", loci.size(), loci.size());
@@ -283,7 +304,7 @@ public class BaseStepPipeline {
 
         for (Locus locus : loci) {
             futures.add(pool.submit(() -> {
-                PipelineResult pr = runOneSafe(config, locus, ldWindow);
+                PipelineResult pr = runOneSafe(config, locus, ldWindow, rows.get(locus.id));
                 int completed = done.incrementAndGet();
                 if (progress != null) {
                     progress.update("Building base artifacts (" + threads + " threads)",
@@ -309,9 +330,9 @@ public class BaseStepPipeline {
         return results;
     }
 
-    private static PipelineResult runOneSafe(Config config, Locus locus, int ldWindow) {
+    private static PipelineResult runOneSafe(Config config, Locus locus, int ldWindow, File locusRows) {
         try {
-            PipelineResult pr = runAll(config, locus, ldWindow);
+            PipelineResult pr = runAll(config, locus, ldWindow, locusRows);
             if (!pr.ok) {
                 System.err.printf("[BaseStepPipeline] Locus %s failed: %s%n",
                     locus.id, pr.error);
