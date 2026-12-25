@@ -8,8 +8,6 @@
 <link rel="stylesheet" href="lynx-server.css">
 <script src="lynx-server.js"></script>
 <script src="assets/vendor/d3.v7.min.js"></script>
-<script src="assets/vendor/jspdf.umd.min.js"></script>
-<script src="assets/vendor/html2canvas.min.js"></script>
 <script src="assets/vendor/js-yaml.min.js"></script>
 <script>
 // Expose project API base to annotations.js (loaded next)
@@ -1268,6 +1266,24 @@ function loadScript(src) {
   });
 }
 
+// Data requests may take this long: a visitor on a slow connection needs well over 10 s for one locus
+const DATA_TIMEOUT_MS = 90000;
+
+// The export libraries (560 KB) are fetched at the first PDF or PNG export, not with the page
+const EXPORT_LIBS = ['assets/vendor/jspdf.umd.min.js', 'assets/vendor/html2canvas.min.js'];
+let exportLibsPromise = null;
+function loadExportLibs() {
+  if (!exportLibsPromise) {
+    exportLibsPromise = Promise.all(EXPORT_LIBS.map(loadScript)).catch(e => {
+      // Forget the failed tags so the next export tries again
+      EXPORT_LIBS.forEach(src => document.querySelector(`script[src="${src}"]`)?.remove());
+      exportLibsPromise = null;
+      throw new Error('The export libraries could not be downloaded. Please try again. (' + e.message + ')');
+    });
+  }
+  return exportLibsPromise;
+}
+
 // Loads every evidence table attached to this project (Feature A). Fully backward-compatible:
 // if the project has none, EVIDENCE_TRACKS stays empty and no per-locus rendering path does
 // anything extra. Fetched once here (called from init(), before the first render) rather than
@@ -1276,12 +1292,12 @@ async function loadEvidenceTracks() {
   EVIDENCE_TRACKS = [];
   if (!PROJECT_API) return;
   try {
-    const listResp = await fetchWithTimeout(`${PROJECT_API}/evidence`, 4000);
+    const listResp = await fetchWithTimeout(`${PROJECT_API}/evidence`, DATA_TIMEOUT_MS);
     if (!listResp.ok) return;
     const list = await listResp.json();
     for (const meta of (list || [])) {
       try {
-        const dataResp = await fetchWithTimeout(`${PROJECT_API}/evidence/${encodeURIComponent(meta.name)}`, 6000);
+        const dataResp = await fetchWithTimeout(`${PROJECT_API}/evidence/${encodeURIComponent(meta.name)}`, DATA_TIMEOUT_MS);
         if (!dataResp.ok) continue;
         const rows = await dataResp.json();
         EVIDENCE_TRACKS.push({
@@ -1299,7 +1315,7 @@ async function loadEvidenceTracks() {
 async function loadManifest() {
   // Try HTTP server
   try {
-    const res = await fetchWithTimeout(PROJECT_API ? `${PROJECT_API}/manifest` : `${SERVER}/manifest`, 1500);
+    const res = await fetchWithTimeout(PROJECT_API ? `${PROJECT_API}/manifest` : `${SERVER}/manifest`, DATA_TIMEOUT_MS);
     if (res.ok) return await res.json();
   } catch(e) {}
   // Fall back to .js
@@ -1350,7 +1366,7 @@ async function loadLocusFresh(idx) {
   let data = null;
   // The regulatory marks and the scE2G links do not depend on the locus JSON: ask for all three at once
   const regP = PROJECT_API
-    ? fetchWithTimeout(`${PROJECT_API}/locus/${idx}/regulatory`, 4000).then(r => r.ok ? r.json() : null)
+    ? fetchWithTimeout(`${PROJECT_API}/locus/${idx}/regulatory`, DATA_TIMEOUT_MS).then(r => r.ok ? r.json() : null)
         .catch(e => { console.warn('[Regulatory] failed to load locus ' + idx + ':', e.message); return null; })
     : Promise.resolve(null);
   const sel = sce2gSelection();
@@ -1361,7 +1377,7 @@ async function loadLocusFresh(idx) {
     : Promise.resolve(null);
   // Try HTTP server — fetch raw text so we can sanitize double-comma artifacts
   try {
-    const res = await fetchWithTimeout(PROJECT_API ? `${PROJECT_API}/locus/${idx}` : `${SERVER}/locus/${idx}`, 2000);
+    const res = await fetchWithTimeout(PROJECT_API ? `${PROJECT_API}/locus/${idx}` : `${SERVER}/locus/${idx}`, DATA_TIMEOUT_MS);
     if (res.ok) {
       const raw = await res.text();
       data = JSON.parse(sanitizeJsonText(raw));
@@ -1537,9 +1553,6 @@ async function init() {
   }
 
   renderViewport(false);
-  // Preload neighbors
-  if (currentStart + 1 < lociOrder.length) preload(lociOrder[currentStart + 1]);
-  if (currentStart > 0) preload(lociOrder[currentStart - 1]);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1573,7 +1586,7 @@ async function renderViewport(animate) {
   if (isCached) {
     fillPanel(locusCache.get(idx), panel);
   } else {
-    loadLocus(idx).then(data => { if (data) fillPanel(data, panel); });
+    loadLocus(idx).then(data => { if (data) fillPanel(data, panel); else showLocusLoadError(panel); });
   }
 
   updateNavUI();
@@ -1584,17 +1597,29 @@ async function renderViewport(animate) {
     container.classList.remove('transitioning');
   }
 
-  // Preload neighbors for fast stepping
-  for (let d = 1; d <= 2; d++) {
-    if (currentStart + d < lociOrder.length) preload(lociOrder[currentStart + d]);
-    if (currentStart - d >= 0) preload(lociOrder[currentStart - d]);
+  preloadNeighbors(currentStart);
+}
+
+// Loads the neighbours for fast stepping, one at a time and only after the locus on screen,
+// so they do not take bandwidth from it on a slow connection
+async function preloadNeighbors(start) {
+  if (!await loadLocus(lociOrder[start])) return;
+  for (const d of [1, -1, 2, -2]) {
+    if (currentStart !== start) return;
+    const idx = lociOrder[start + d];
+    if (idx >= 1) await loadLocus(idx);
   }
 }
 
-function preload(idx) {
-  if (idx >= 1 && !locusCache.has(idx)) {
-    loadLocus(idx); // fire-and-forget
-  }
+function showLocusLoadError(panel) {
+  const box = panel.querySelector('.plot-loading');
+  if (!box) return;
+  panel.querySelector('.lh-top').textContent = '';
+  box.textContent = 'The data for this locus could not be loaded. The connection may be slow or interrupted. ';
+  const btn = document.createElement('button');
+  btn.textContent = 'Try again';
+  btn.addEventListener('click', () => renderViewport(false));
+  box.appendChild(btn);
 }
 
 function makePanelShell(entry) {
@@ -4012,12 +4037,12 @@ function setupToggles() {
 // PNG download
 // ═══════════════════════════════════════════════════════════════
 function downloadPng(panelEl, name) {
-  html2canvas(panelEl, {scale:2, useCORS:true}).then(canvas => {
+  loadExportLibs().then(() => html2canvas(panelEl, {scale:2, useCORS:true})).then(canvas => {
     const a = document.createElement('a');
     a.href = canvas.toDataURL('image/png');
     a.download = (name||'locus').replace(/\s+/g,'_') + '.png';
     a.click();
-  });
+  }).catch(e => alert('Image export failed: ' + e.message));
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -4128,7 +4153,7 @@ function setupPdfDialog() {
     progModal.classList.add('open');
     pdfCancelled = false;
     const run = cfg.mode === 'genome' ? runGenomePdfExport(cfg) : runPdfExport(cfg);
-    run.finally(() => progModal.classList.remove('open'));
+    run.catch(e => alert('PDF export failed: ' + e.message)).finally(() => progModal.classList.remove('open'));
   });
 
   document.getElementById('pdf-cancel-btn').addEventListener('click', () => {
@@ -4170,6 +4195,7 @@ function readPdfConfig() {
 }
 
 async function runPdfExport(cfg) {
+  await loadExportLibs();
   const { jsPDF } = window.jspdf;
   const pdf = new jsPDF({
     orientation: cfg.orientation,
@@ -4353,7 +4379,7 @@ async function loadSkyline() {
     : [`${SERVER}/data/genome_skyline.json`];
   for (const url of urls) {
     try {
-      const res = await fetchWithTimeout(url, 2000);
+      const res = await fetchWithTimeout(url, DATA_TIMEOUT_MS);
       if (res.ok) { _skyData = await res.json(); return; }
     } catch(e) {}
   }
@@ -4528,6 +4554,7 @@ function renderGenomeChromosomePanel(container, chr, chrOffset, chrLength, lociF
 }
 
 async function runGenomePdfExport(cfg) {
+  await loadExportLibs();
   const { jsPDF } = window.jspdf;
   const pdf = new jsPDF({ orientation: cfg.orientation, unit: 'mm', format: cfg.pageSize });
   const pageW = cfg.orientation === 'landscape' ? 297 : 210;
